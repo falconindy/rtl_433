@@ -155,8 +155,10 @@ typedef struct mqtt_client {
     int publish_flags; // MG_MQTT_RETAIN | MG_MQTT_QOS(0)
     unsigned qos;
     inflight_t inflight;
-    int connack_ok;      // CONNACK accepted on the current connection
-    double connect_time; // when the current TCP connection came up
+    int connack_ok;   // CONNACK accepted on the current connection
+    double last_recv; // time of the last packet from the broker, or of connecting
+    double last_ping; // time we last sent a PINGREQ
+    int keepalive;    // seconds, ping the broker and expect a reply; 0 to disable
 } mqtt_client_t;
 
 // Seconds to wait for a CONNACK after the TCP connection is up.
@@ -175,6 +177,14 @@ static void mqtt_client_event(struct mg_connection *nc, int ev, void *ev_data)
     //if (ev != MG_EV_POLL)
     //    fprintf(stderr, "MQTT user handler got event %d\n", ev);
 
+    // Any packet from the broker shows the connection is alive
+    if (ev >= MG_MQTT_EVENT_BASE) {
+        if (!ctx) {
+            return; // shutting down
+        }
+        ctx->last_recv = mg_time();
+    }
+
     switch (ev) {
     case MG_EV_CONNECT: {
         int connect_status = *(int *)ev_data;
@@ -185,8 +195,9 @@ static void mqtt_client_event(struct mg_connection *nc, int ev, void *ev_data)
             if (ctx) {
                 // Don't reset reconnect_delay yet: a local proxy may accept the
                 // TCP connection even when the broker is unreachable.
-                ctx->connack_ok   = 0;
-                ctx->connect_time = mg_time();
+                ctx->connack_ok = 0;
+                ctx->last_recv  = mg_time();
+                ctx->last_ping  = ctx->last_recv;
                 mg_send_mqtt_handshake_opt(nc, ctx->client_id, ctx->mqtt_opts);
 
                 // Send us MG_EV_TIMER event after 500 milliseconds
@@ -323,13 +334,24 @@ static void mqtt_client_timer(struct mg_connection *nc, int ev, void *ev_data)
                 break;
             }
 
-            // Drop a connection that never got a CONNACK, e.g. when a proxy
-            // accepted the TCP connection but has no route to the broker.
-            // MG_EV_CLOSE then reconnects.
-            if (!ctx->connack_ok && now - ctx->connect_time > MQTT_CONNACK_TIMEOUT) {
+            // Drop a connection the broker stopped answering, e.g. when a
+            // proxy accepted the TCP connection but has no route to the broker,
+            // or the network path silently died. MG_EV_CLOSE then reconnects.
+            int keep_alive = ctx->keepalive;
+            if (!ctx->connack_ok && now - ctx->last_recv > MQTT_CONNACK_TIMEOUT) {
                 print_logf(LOG_WARNING, "MQTT", "MQTT no CONNACK from broker in %d seconds", MQTT_CONNACK_TIMEOUT);
                 ctx->conn->flags |= MG_F_CLOSE_IMMEDIATELY;
                 break;
+            }
+            if (keep_alive > 0 && ctx->connack_ok && now - ctx->last_recv > keep_alive) {
+                print_logf(LOG_WARNING, "MQTT", "MQTT no response from broker in %d seconds", keep_alive);
+                ctx->conn->flags |= MG_F_CLOSE_IMMEDIATELY;
+                break;
+            }
+            // Publishes don't get a response with QoS 0, ping to get one.
+            if (keep_alive > 0 && ctx->connack_ok && now - ctx->last_ping >= keep_alive / 2.0) {
+                mg_mqtt_ping(ctx->conn);
+                ctx->last_ping = now;
             }
 
             // check inflight...
@@ -362,13 +384,15 @@ static void mqtt_client_timer(struct mg_connection *nc, int ev, void *ev_data)
     }
 }
 
-static mqtt_client_t *mqtt_client_init(struct mg_mgr *mgr, tls_opts_t *tls_opts, char const *host, char const *port, char const *user, char const *pass, char const *client_id, int retain, int qos, char const *availability)
+static mqtt_client_t *mqtt_client_init(struct mg_mgr *mgr, tls_opts_t *tls_opts, char const *host, char const *port, char const *user, char const *pass, char const *client_id, int retain, int qos, int keepalive, char const *availability)
 {
     mqtt_client_t *ctx = calloc(1, sizeof(*ctx));
     if (!ctx)
         FATAL_CALLOC("mqtt_client_init()");
 
     ctx->qos                 = qos;
+    ctx->keepalive           = keepalive;
+    ctx->mqtt_opts.keep_alive = keepalive; // 0 lets mongoose pick its default (60)
     ctx->mqtt_opts.user_name = user;
     ctx->mqtt_opts.password  = pass;
     ctx->mqtt_opts.will_topic = availability;
@@ -376,7 +400,6 @@ static mqtt_client_t *mqtt_client_init(struct mg_mgr *mgr, tls_opts_t *tls_opts,
     ctx->mqtt_opts.flags |= (availability ? MG_MQTT_WILL_RETAIN : 0);
     ctx->publish_flags  = MG_MQTT_QOS(qos) | (retain ? MG_MQTT_RETAIN : 0);
     // TODO: these should be user configurable options
-    //ctx->mqtt_opts.keepalive = 60;
     //ctx->timeout = 10000L;
     //ctx->cleansession = 1;
     snprintf(ctx->client_id, sizeof(ctx->client_id), "%s", client_id);
@@ -686,6 +709,7 @@ struct data_output *data_output_mqtt_create(struct mg_mgr *mgr, char *param, cha
     char const *pass = getenv("MQTT_PASSWORD");
     int retain       = 0;
     int qos          = 0;
+    int keepalive    = 0; // disabled by default, so a flaky link doesn't drop the connection
 
     // parse host and port
     tls_opts_t tls_opts = {0};
@@ -713,6 +737,13 @@ struct data_output *data_output_mqtt_create(struct mg_mgr *mgr, char *param, cha
             retain = atobv(val, 1);
         else if (!strcasecmp(key, "q") || !strcasecmp(key, "qos"))
             qos = atoiv(val, 1);
+        else if (!strcasecmp(key, "k") || !strcasecmp(key, "keepalive")) {
+            keepalive = atoiv(val, 60);
+            if (keepalive < 0 || keepalive > 65535) {
+                print_log(LOG_FATAL, "MQTT", "keepalive must be 0 (off) to 65535 seconds.");
+                exit(1);
+            }
+        }
         else if (!strcasecmp(key, "b") || !strcasecmp(key, "base"))
             base_topic = val;
         // LWT availability status topic
@@ -776,7 +807,7 @@ struct data_output *data_output_mqtt_create(struct mg_mgr *mgr, char *param, cha
     mqtt->output.print_int    = print_mqtt_int;
     mqtt->output.output_free  = data_output_mqtt_free;
 
-    mqtt->mqc = mqtt_client_init(mgr, &tls_opts, host, port, user, pass, client_id, retain, qos, mqtt->availability);
+    mqtt->mqc = mqtt_client_init(mgr, &tls_opts, host, port, user, pass, client_id, retain, qos, keepalive, mqtt->availability);
 
     return (struct data_output *)mqtt;
 }

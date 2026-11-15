@@ -267,7 +267,7 @@ static void help_output(void)
             "\tSpecify MQTT server with e.g. -F mqtt://localhost:1883\n"
             "\tDefault user and password are read from MQTT_USERNAME and MQTT_PASSWORD env vars.\n"
             "\tAdd MQTT options with e.g. -F \"mqtt://host:1883,opt=arg\"\n"
-            "\tMQTT options are: user=foo, pass=bar, retain[=0|1], <format>[=topic]\n"
+            "\tMQTT options are: user=foo, pass=bar, retain[=0|1], keepalive[=seconds], <format>[=topic]\n"
             "\tSupported MQTT formats: (default is all)\n"
             "\t  availability: posts availability (online/offline)\n"
             "\t  events: posts JSON event data, default \"<base>/events\"\n"
